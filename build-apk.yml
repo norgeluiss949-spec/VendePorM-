@@ -1,0 +1,112 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Preparar Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Instalar platform 35
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+
+      - name: Generar archivos que falten
+        run: |
+          chmod +x ./gradlew || true
+          # local.properties no hace falta en CI con setup-android
+          if [ ! -f app/debug.keystore ]; then
+            keytool -genkey -v -keystore app/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 100000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          echo "Repo layout:"
+          ls -la
+          ls -la app/ || true
+          find app/src -maxdepth 3 -type d
+
+      - name: Compilar APK debug (ambos flavors)
+        run: |
+          chmod +x ./gradlew
+          # Con product flavors, assembleDebug genera todas las variantes debug
+          ./gradlew assembleSinCerebroDebug assembleConCerebroDebug --stacktrace 2>&1 | tee build.log
+
+      - name: Localizar y verificar APK
+        run: |
+          set -e
+          echo "=== Buscando APKs en todo app/build ==="
+          find app/build -name "*.apk" -type f -exec ls -lh {} \; || true
+
+          # Aceptar cualquier APK debug generado (con o sin flavor)
+          APK_SIN=$(find app/build/outputs -path "*sinCerebro*" -name "*.apk" -type f | head -1)
+          APK_CON=$(find app/build/outputs -path "*conCerebro*" -name "*.apk" -type f | head -1)
+          APK_ANY=$(find app/build/outputs -name "*.apk" -type f | head -1)
+
+          if [ -n "$APK_SIN" ]; then
+            echo "OK sinCerebro: $APK_SIN ($(du -h "$APK_SIN" | cut -f1))"
+          fi
+          if [ -n "$APK_CON" ]; then
+            echo "OK conCerebro: $APK_CON ($(du -h "$APK_CON" | cut -f1))"
+          fi
+
+          if [ -z "$APK_ANY" ]; then
+            echo "Error: Gradle termino pero no se genero ningun APK debug."
+            echo "=== Ultimas 80 lineas de build.log ==="
+            tail -80 build.log || true
+            echo "=== Arbol app/build/outputs ==="
+            find app/build/outputs -type f 2>/dev/null | head -50 || true
+            exit 1
+          fi
+
+          echo "APK(s) listos."
+
+      - name: Subir APK sinCerebro
+        uses: actions/upload-artifact@v4
+        with:
+          name: vende-por-mi-sinCerebro-debug
+          path: |
+            app/build/outputs/apk/sinCerebro/debug/*.apk
+            app/build/outputs/**/sinCerebro*/**/*.apk
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Subir APK conCerebro
+        uses: actions/upload-artifact@v4
+        with:
+          name: vende-por-mi-conCerebro-debug
+          path: |
+            app/build/outputs/apk/conCerebro/debug/*.apk
+            app/build/outputs/**/conCerebro*/**/*.apk
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Subir informes si fallo
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-failure-logs
+          path: |
+            build.log
+            app/build/reports/**
+            app/build/outputs/**
+          if-no-files-found: ignore
+          retention-days: 7
